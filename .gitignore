@@ -1,0 +1,24 @@
+@"
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+backend/.venv/
+.venv/
+
+# Python generated files
+__pycache__/
+*.pyc
+
+# Build artifacts
+dist/
+*.tsbuildinfo
+
+# Local databases and logs
+*.db
+*.log
+"@ | Add-Content .gitignore
