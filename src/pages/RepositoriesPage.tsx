@@ -1,431 +1,875 @@
 import {
-Cloud,
-GitBranch,
-GitCommitHorizontal,
-RefreshCw,
-ExternalLink,
-Lock,
-Globe,
+  Cloud,
+  GitBranch,
+  GitCommitHorizontal,
+  RefreshCw,
+  ExternalLink,
+  Lock,
+  Globe,
+  FileCode,
+  Folder,
+  Search,
+  X,
+  Download,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+
+import { useEffect, useMemo, useState } from 'react';
+
 import { useWorkspace } from '@/contexts/WorkspaceContext';
 import { PageHeader, PageBody } from '@/components/layout/PageHeader';
 import { Panel, EmptyState } from '@/components/common/Panel';
 import { StatusBadge } from '@/components/common/StatusBadge';
 import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { supabase } from '@/lib/supabaseClient';
+import { syncGitHubRepositories } from '@/lib/dataService';
 import type { Repository } from '@/types';
 
 interface GitHubRepository {
-id: number;
-name: string;
-full_name: string;
-description: string | null;
-html_url: string;
-private: boolean;
-language: string | null;
-default_branch: string;
-updated_at: string;
-pushed_at: string | null;
+  id: number;
+  name: string;
+  full_name: string;
+  description: string | null;
+  html_url: string;
+  private: boolean;
+  language: string | null;
+  default_branch: string;
+  updated_at: string;
 }
 
-const STATUS_VARIANT: Record\<Repository['status'], 'success' | 'warning' | 'error'> = {
-connected: 'success',
-syncing: 'warning',
-error: 'error',
+interface GitHubResponse {
+  connected: boolean;
+  user: {
+    login: string;
+    name: string | null;
+    avatar_url: string;
+    html_url: string;
+  };
+  repositories: GitHubRepository[];
+}
+
+interface RepositoryFile {
+  path: string;
+  sha: string;
+  size: number;
+  content: string;
+}
+
+interface FetchFilesResponse {
+  success: boolean;
+  repository: string;
+  branch: string;
+  total_tree_entries: number;
+  eligible_files: number;
+  fetched_files: number;
+  skipped_files: number;
+  tree_truncated: boolean;
+  total_content_bytes: number;
+  files: RepositoryFile[];
+}
+
+type StoredRepository = Repository & {
+  github_id?: number;
+  html_url?: string;
+  is_private?: boolean;
+  github_updated_at?: string;
+};
+
+const STATUS_VARIANT: Record<
+  Repository['status'],
+  'success' | 'warning' | 'error'
+> = {
+  connected: 'success',
+  syncing: 'warning',
+  error: 'error',
 };
 
 export default function RepositoriesPage() {
-const { repositories, projects, activeProject, loading } = useWorkspace();
+  const {
+    repositories,
+    projects,
+    activeProject,
+    loading,
+    refresh,
+  } = useWorkspace();
 
-const [selected, setSelected] = useState\<Repository | null>(null);
-const [connecting, setConnecting] = useState(false);
-const [fetching, setFetching] = useState(false);
-const [githubRepos, setGithubRepos] = useState\<GitHubRepository[]>([]);
-const [connectionError, setConnectionError] = useState\<string | null>(null);
-const [githubConnected, setGithubConnected] = useState(false);
+  const [selected, setSelected] = useState<Repository | null>(null);
 
-const visible = activeProject
-? repositories.filter((r) => r.project_id === activeProject.id)
-: repositories;
+  const [githubRepos, setGithubRepos] = useState<GitHubRepository[]>([]);
+  const [githubUser, setGithubUser] = useState('');
+  const [tokenInput, setTokenInput] = useState('');
 
-const projectFor = (r: Repository) =>
-projects.find((p) => p.id === r.project_id);
+  const [githubConnected, setGithubConnected] = useState(false);
+  const [fetchingRepos, setFetchingRepos] = useState(false);
+  const [connecting, setConnecting] = useState(false);
 
-// Fetch repositories from GitHub using the OAuth provider token.
-const fetchGitHubRepositories = async (providerToken?: string | null) => {
-if (!providerToken) {
-setGithubConnected(false);
-return;
-}
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-```
-setFetching(true);
-setConnectionError(null);
+  // Repository file fetching state.
+  const [fetchingRepositoryId, setFetchingRepositoryId] = useState<number | null>(null);
+  const [fetchResult, setFetchResult] = useState<FetchFilesResponse | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = useState<RepositoryFile | null>(null);
+  const [fileSearch, setFileSearch] = useState('');
 
-try {
-  const response = await fetch(
-    'https://api.github.com/user/repos?per_page=100&sort=updated&direction=desc',
-    {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${providerToken}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-    },
-  );
+  // Restore previously synchronized repositories from Supabase.
+  useEffect(() => {
+    if (loading) return;
 
-  if (!response.ok) {
-    if (response.status === 401) {
-      throw new Error('GitHub authorization expired. Please reconnect your account.');
+    const syncedRepos = repositories.filter(
+      (repo) => repo.provider?.toLowerCase() === 'github'
+    ) as StoredRepository[];
+
+    if (syncedRepos.length > 0) {
+      setGithubConnected(true);
+
+      setGithubRepos(
+        syncedRepos
+          .filter((repo) => repo.github_id && repo.html_url)
+          .map((repo) => ({
+            id: repo.github_id!,
+            name: repo.name.split('/').pop() || repo.name,
+            full_name: repo.name,
+            description: null,
+            html_url: repo.html_url!,
+            private: repo.is_private ?? false,
+            language: repo.language || null,
+            default_branch: repo.default_branch,
+            updated_at: repo.github_updated_at || repo.last_commit_at,
+          }))
+      );
     }
-    if (response.status === 403) {
-      throw new Error('GitHub API rate limit reached or repository permissions are insufficient.');
+  }, [repositories, loading]);
+
+  const visible = activeProject
+    ? repositories.filter((repo) => repo.project_id === activeProject.id)
+    : repositories;
+
+  const projectFor = (repository: Repository) =>
+    projects.find((project) => project.id === repository.project_id);
+
+  // GitHub connection and repository synchronization.
+  const handleConnectGitHub = async () => {
+    const token = tokenInput.trim();
+
+    if (!token) {
+      setConnectionError('Enter your GitHub Personal Access Token.');
+      return;
     }
-    throw new Error(`GitHub API error: ${response.status}`);
-  }
 
-  const data: GitHubRepository[] = await response.json();
+    setConnecting(true);
+    setFetchingRepos(true);
+    setConnectionError(null);
+    setSuccessMessage(null);
 
-  setGithubRepos(data);
-  setGithubConnected(true);
-} catch (error) {
-  setConnectionError(
-    error instanceof Error ? error.message : 'Unable to fetch GitHub repositories.',
-  );
-} finally {
-  setFetching(false);
-}
-```
+    try {
+      const response = await fetch(
+        'http://localhost:8000/api/github/connect',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ token }),
+        }
+      );
 
-};
+      const result = await response.json();
 
-// Check the current Supabase session when the page loads.
-useEffect(() => {
-if (!supabase) return;
-
-```
-let mounted = true;
-
-const checkSession = async () => {
-  const { data, error } = await supabase.auth.getSession();
-
-  if (!mounted || error) return;
-
-  const token = data.session?.provider_token;
-
-  if (token) {
-    await fetchGitHubRepositories(token);
-  }
-};
-
-void checkSession();
-
-const {
-  data: { subscription },
-} = supabase.auth.onAuthStateChange((_event, session) => {
-  if (!mounted) return;
-
-  if (session?.provider_token) {
-    void fetchGitHubRepositories(session.provider_token);
-  }
-});
-
-return () => {
-  mounted = false;
-  subscription.unsubscribe();
-};
-```
-
-}, []);
-
-const handleConnectGitHub = async () => {
-if (!supabase) {
-setConnectionError('Supabase is not configured. Check your environment variables.');
-return;
-}
-
-```
-setConnecting(true);
-setConnectionError(null);
-
-try {
-  const { error } = await supabase.auth.signInWithOAuth({
-    provider: 'github',
-    options: {
-      scopes: 'read:user user:email public_repo',
-      redirectTo: `${window.location.origin}${window.location.pathname}`,
-    },
-  });
-
-  if (error) throw error;
-} catch (error) {
-  setConnectionError(
-    error instanceof Error ? error.message : 'Unable to connect to GitHub.',
-  );
-  setConnecting(false);
-}
-```
-
-};
-
-const handleRefreshGitHub = async () => {
-if (!supabase) return;
-
-```
-const { data, error } = await supabase.auth.getSession();
-
-if (error) {
-  setConnectionError(error.message);
-  return;
-}
-
-await fetchGitHubRepositories(data.session?.provider_token);
-```
-
-};
-
-return (
-\<div>
-\<PageHeader
-title="Repositories"
-description={
-activeProject
-? `Repositories linked to ${activeProject.name}`
-: 'Manage your connected repositories'
-}
-actions={
-\<div className="flex items-center gap-2">
-{githubConnected && (
-\<button              onClick={handleRefreshGitHub}              disabled={fetching}              className="flex h-7 items-center gap-1.5 rounded-sm border border-border px-2.5 text-[12px] text-secondary-foreground hover\:bg-elevated disabled\:opacity-50"            >
-\<RefreshCw className={cn('h-3.5 w-3.5', fetching && 'animate-spin')} />
-Refresh
-\</button>
-)}
-
-```
-        <button
-          onClick={handleConnectGitHub}
-          disabled={connecting}
-          className="flex h-7 items-center gap-1.5 rounded-sm border border-border bg-surface px-2.5 text-[12px] text-secondary-foreground hover:bg-elevated hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-          title="Connect your GitHub account"
-        >
-          <Cloud className="h-3.5 w-3.5" strokeWidth={1.75} />
-          {connecting ? 'Connecting...' : githubConnected ? 'GitHub Connected' : 'Connect GitHub'}
-        </button>
-      </div>
-    }
-  />
-
-  <PageBody>
-    {connectionError && (
-      <div className="mb-4 rounded-sm border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-400">
-        {connectionError}
-      </div>
-    )}
-
-    {/* Actual GitHub repositories */}
-    <Panel
-      title="Your GitHub repositories"
-      action={
-        <span className="text-[11px] text-muted-foreground">
-          {githubConnected ? `${githubRepos.length} repositories found` : 'GitHub not connected'}
-        </span>
+      if (!response.ok) {
+        throw new Error(
+          typeof result.detail === 'string'
+            ? result.detail
+            : 'GitHub connection failed.'
+        );
       }
-      bodyClassName="overflow-x-auto"
-    >
-      {fetching ? (
-        <div className="flex items-center justify-center gap-2 px-3 py-8 text-[12px] text-muted-foreground">
-          <RefreshCw className="h-4 w-4 animate-spin" />
-          Fetching repositories from GitHub...
-        </div>
-      ) : !githubConnected ? (
-        <EmptyState
-          icon={Cloud}
-          title="Connect your GitHub account"
-          description="Authorize DevSync to retrieve your repositories."
-        />
-      ) : githubRepos.length === 0 ? (
-        <EmptyState
-          icon={GitBranch}
-          title="No repositories found"
-          description="Your GitHub account does not have any accessible repositories."
-        />
-      ) : (
-        <table className="w-full text-left text-[12px]">
-          <thead>
-            <tr className="border-b border-border text-[10px] uppercase tracking-widest text-muted-foreground">
-              <th className="px-3 py-2 font-medium">Repository</th>
-              <th className="px-3 py-2 font-medium">Language</th>
-              <th className="px-3 py-2 font-medium">Visibility</th>
-              <th className="hidden px-3 py-2 font-medium sm:table-cell">Default branch</th>
-              <th className="px-3 py-2 font-medium">Last updated</th>
-              <th className="px-3 py-2 font-medium">GitHub</th>
-            </tr>
-          </thead>
 
-          <tbody>
-            {githubRepos.map((repo) => (
-              <tr
-                key={repo.id}
-                className="border-b border-border/60 last:border-0 hover:bg-elevated"
+      const data: GitHubResponse = result;
+
+      setGithubRepos(data.repositories);
+      setGithubUser(data.user.login);
+      setGithubConnected(true);
+
+      // Keep PAT in React memory for repository file fetching.
+      // It is not saved in localStorage or Supabase.
+
+      setSuccessMessage(
+        `GitHub connected successfully as ${data.user.login}.`
+      );
+
+      try {
+        await syncGitHubRepositories(data.repositories);
+        await refresh();
+
+        setSuccessMessage(
+          `GitHub connected. ${data.repositories.length} repositories synchronized successfully.`
+        );
+      } catch (syncError) {
+        console.error('SUPABASE SYNC ERROR:', syncError);
+
+        setConnectionError(
+          `GitHub connected, but repository synchronization failed: ${
+            syncError instanceof Error
+              ? syncError.message
+              : 'Unknown Supabase error'
+          }`
+        );
+      }
+    } catch (error) {
+      console.error('GITHUB CONNECTION ERROR:', error);
+
+      setConnectionError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to connect to GitHub.'
+      );
+    } finally {
+      setConnecting(false);
+      setFetchingRepos(false);
+    }
+  };
+
+  // Refresh repository data from Supabase.
+  const handleRefresh = async () => {
+    setFetchingRepos(true);
+    setConnectionError(null);
+    setSuccessMessage(null);
+
+    try {
+      await refresh();
+      setSuccessMessage('Repositories refreshed successfully.');
+    } catch (error) {
+      setConnectionError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to refresh repositories.'
+      );
+    } finally {
+      setFetchingRepos(false);
+    }
+  };
+
+  // Fetch source files from a selected GitHub repository.
+  const handleFetchFiles = async (repo: GitHubRepository) => {
+    const token = tokenInput.trim();
+
+    if (!token) {
+      setFetchError(
+        'Your GitHub token is not available in this session. Enter your PAT and click Reconnect and Sync before fetching files.'
+      );
+      return;
+    }
+
+    setFetchingRepositoryId(repo.id);
+    setFetchError(null);
+    setFetchResult(null);
+    setSelectedFile(null);
+    setFileSearch('');
+
+    try {
+      const [owner, repositoryName] = repo.full_name.split('/');
+
+      if (!owner || !repositoryName) {
+        throw new Error('Invalid GitHub repository name.');
+      }
+
+      const response = await fetch(
+        'http://localhost:8000/api/github/repository/files',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            token,
+            owner,
+            repo: repositoryName,
+            branch: repo.default_branch,
+            max_files: 30,
+          }),
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          typeof result.detail === 'string'
+            ? result.detail
+            : 'Unable to fetch repository files.'
+        );
+      }
+
+      const data: FetchFilesResponse = result;
+
+      setFetchResult(data);
+
+      if (data.files.length > 0) {
+        setSelectedFile(data.files[0]);
+      }
+    } catch (error) {
+      console.error('REPOSITORY FILE FETCH ERROR:', error);
+
+      setFetchError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to fetch repository files.'
+      );
+    } finally {
+      setFetchingRepositoryId(null);
+    }
+  };
+
+  // Filter fetched files by their path.
+  const filteredFiles = useMemo(() => {
+    if (!fetchResult) return [];
+
+    const query = fileSearch.trim().toLowerCase();
+
+    if (!query) return fetchResult.files;
+
+    return fetchResult.files.filter((file) =>
+      file.path.toLowerCase().includes(query)
+    );
+  }, [fetchResult, fileSearch]);
+
+  const formatBytes = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  return (
+    <div>
+      <PageHeader
+        title="Repositories"
+        description={
+          activeProject
+            ? `Repositories linked to ${activeProject.name}`
+            : 'Manage and explore your GitHub repositories'
+        }
+        actions={
+          <button
+            onClick={handleRefresh}
+            disabled={fetchingRepos || loading}
+            className="flex h-7 items-center gap-1.5 rounded-sm border border-border bg-surface px-2.5 text-[12px] text-secondary-foreground hover:bg-elevated disabled:opacity-50"
+          >
+            <RefreshCw
+              className={cn(
+                'h-3.5 w-3.5',
+                fetchingRepos && 'animate-spin'
+              )}
+            />
+            Refresh
+          </button>
+        }
+      />
+
+      <PageBody>
+        {/* GitHub connection */}
+        <Panel title="GitHub connection" bodyClassName="p-3">
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-1">
+              <label className="text-[11px] font-medium text-muted-foreground">
+                GitHub Personal Access Token
+              </label>
+
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={(event) => setTokenInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !connecting) {
+                    void handleConnectGitHub();
+                  }
+                }}
+                placeholder="Paste your GitHub token"
+                autoComplete="off"
+                className="h-9 w-full rounded-sm border border-border bg-background px-3 text-[12px] text-foreground outline-none placeholder:text-muted-foreground focus:border-accent"
+              />
+
+              <p className="text-[10px] text-muted-foreground">
+                Your token is held temporarily in application memory for
+                repository fetching. It is not stored in Supabase or
+                browser storage and is lost when this page is refreshed.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={handleConnectGitHub}
+                disabled={connecting || !tokenInput.trim()}
+                className="flex h-8 items-center gap-1.5 rounded-sm bg-accent px-3 text-[12px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <td className="max-w-[280px] px-3 py-3">
-                  <p className="font-medium text-foreground">{repo.full_name}</p>
-                  <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                    {repo.description || 'No description provided'}
-                  </p>
-                </td>
+                {connecting ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5" />
+                )}
 
-                <td className="px-3 py-3 text-secondary-foreground">
-                  {repo.language || '—'}
-                </td>
+                {connecting
+                  ? 'Synchronizing...'
+                  : githubConnected
+                    ? 'Reconnect and Sync'
+                    : 'Connect GitHub'}
+              </button>
 
-                <td className="px-3 py-3">
-                  <StatusBadge variant="muted">
-                    <span className="flex items-center gap-1">
-                      {repo.private ? (
-                        <Lock className="h-3 w-3" />
-                      ) : (
-                        <Globe className="h-3 w-3" />
-                      )}
-                      {repo.private ? 'Private' : 'Public'}
-                    </span>
-                  </StatusBadge>
-                </td>
-
-                <td className="hidden px-3 py-3 font-mono text-[11px] text-secondary-foreground sm:table-cell">
-                  {repo.default_branch}
-                </td>
-
-                <td className="px-3 py-3 text-muted-foreground">
-                  {relativeTime(repo.updated_at)}
-                </td>
-
-                <td className="px-3 py-3">
-                  <a
-                    href={repo.html_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-accent hover:underline"
-                  >
-                    Open <ExternalLink className="h-3 w-3" />
-                  </a>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-    </Panel>
-
-    {/* Repositories already stored in DevSync */}
-    <div className="mt-5">
-      <Panel title="Connected DevSync repositories" bodyClassName="overflow-x-auto">
-        {loading ? (
-          <div className="px-3 py-8 text-center text-[12px] text-muted-foreground">
-            Loading repositories...
-          </div>
-        ) : visible.length === 0 ? (
-          <EmptyState
-            icon={GitBranch}
-            title="No linked repositories"
-            description="Your GitHub repositories will appear here after you link them to a DevSync project."
-          />
-        ) : (
-          <table className="w-full text-left text-[12px]">
-            <thead>
-              <tr className="border-b border-border text-[10px] uppercase tracking-widest text-muted-foreground">
-                <th className="px-3 py-2 font-medium">Repository</th>
-                <th className="hidden px-3 py-2 font-medium md:table-cell">Project</th>
-                <th className="px-3 py-2 font-medium">Language</th>
-                <th className="hidden px-3 py-2 font-medium sm:table-cell">Default branch</th>
-                <th className="px-3 py-2 font-medium">Last commit</th>
-                <th className="px-3 py-2 font-medium">Status</th>
-              </tr>
-            </thead>
-
-            <tbody>
-              {visible.map((r) => (
-                <tr
-                  key={r.id}
-                  onClick={() => setSelected(r)}
-                  className={cn(
-                    'cursor-pointer border-b border-border/60 last:border-0 transition-colors hover:bg-elevated',
-                    selected?.id === r.id && 'bg-elevated',
-                  )}
-                >
-                  <td className="px-3 py-2.5">
-                    <span className="flex items-center gap-1.5 font-medium text-foreground">
-                      <GitBranch className="h-3.5 w-3.5 text-muted-foreground" />
-                      {r.name}
-                    </span>
-                  </td>
-
-                  <td className="hidden px-3 py-2.5 text-muted-foreground md:table-cell">
-                    {projectFor(r)?.name ?? '—'}
-                  </td>
-
-                  <td className="px-3 py-2.5">
-                    <StatusBadge variant="muted">{r.language}</StatusBadge>
-                  </td>
-
-                  <td className="hidden px-3 py-2.5 font-mono text-[11px] text-secondary-foreground sm:table-cell">
-                    {r.default_branch}
-                  </td>
-
-                  <td className="max-w-[260px] px-3 py-2.5">
-                    <p className="truncate text-secondary-foreground">{r.last_commit_message}</p>
-                    <p className="text-[10px] text-muted-foreground">
-                      {relativeTime(r.last_commit_at)}
-                    </p>
-                  </td>
-
-                  <td className="px-3 py-2.5">
-                    <StatusBadge variant={STATUS_VARIANT[r.status]}>
-                      {r.status === 'syncing' && (
-                        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-                      )}
-                      {r.status}
-                    </StatusBadge>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </Panel>
-    </div>
-
-    {/* Existing repository detail */}
-    {selected && (
-      <div className="mt-5">
-        <Panel
-          title={`Commit history — ${selected.name}`}
-          action={
-            <button
-              onClick={() => setSelected(null)}
-              className="text-[11px] text-muted-foreground hover:text-secondary-foreground"
-            >
-              Close
-            </button>
-          }
-          bodyClassName="divide-y divide-border/60"
-        >
-          <div className="px-3 py-4 text-[12px] text-muted-foreground">
-            Live commit synchronization will be implemented in the next integration step.
-            <div className="mt-2 flex items-center gap-2 text-secondary-foreground">
-              <GitCommitHorizontal className="h-4 w-4" />
-              Latest recorded commit: {selected.last_commit_message}
+              {githubConnected && (
+                <span className="text-[11px] text-green-400">
+                  {githubUser
+                    ? `Connected as ${githubUser}`
+                    : 'GitHub repositories previously synchronized'}
+                </span>
+              )}
             </div>
           </div>
         </Panel>
-      </div>
-    )}
-  </PageBody>
-</div>
-```
 
-);
+        {/* Connection errors */}
+        {connectionError && (
+          <div className="mt-4 rounded-sm border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-400">
+            {connectionError}
+          </div>
+        )}
+
+        {/* Connection success */}
+        {successMessage && (
+          <div className="mt-4 rounded-sm border border-green-500/30 bg-green-500/10 px-3 py-2 text-[12px] text-green-400">
+            {successMessage}
+          </div>
+        )}
+
+        {/* GitHub repositories */}
+        <div className="mt-5">
+          <Panel
+            title="GitHub repositories"
+            action={
+              <span className="text-[10px] text-muted-foreground">
+                {githubRepos.length} repositories
+              </span>
+            }
+            bodyClassName="overflow-x-auto"
+          >
+            {!githubConnected ? (
+              <EmptyState
+                icon={Cloud}
+                title="GitHub not connected"
+                description="Connect your GitHub account using a Personal Access Token to fetch your repositories."
+              />
+            ) : githubRepos.length === 0 ? (
+              <EmptyState
+                icon={GitBranch}
+                title="No GitHub repositories found"
+                description="No synchronized GitHub repositories are currently available."
+              />
+            ) : (
+              <table className="w-full text-left text-[12px]">
+                <thead>
+                  <tr className="border-b border-border text-[10px] uppercase tracking-widest text-muted-foreground">
+                    <th className="px-3 py-2 font-medium">Repository</th>
+                    <th className="px-3 py-2 font-medium">Visibility</th>
+                    <th className="px-3 py-2 font-medium">Language</th>
+                    <th className="hidden px-3 py-2 font-medium sm:table-cell">
+                      Default branch
+                    </th>
+                    <th className="px-3 py-2 font-medium">Updated</th>
+                    <th className="px-3 py-2 font-medium">Actions</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {githubRepos.map((repo) => (
+                    <tr
+                      key={repo.id}
+                      className="border-b border-border/60 last:border-0 hover:bg-elevated"
+                    >
+                      <td className="px-3 py-3">
+                        <div className="font-medium text-foreground">
+                          {repo.full_name}
+                        </div>
+
+                        <p className="mt-0.5 max-w-[300px] truncate text-[11px] text-muted-foreground">
+                          {repo.description || 'No description provided'}
+                        </p>
+                      </td>
+
+                      <td className="px-3 py-3">
+                        <StatusBadge variant="muted">
+                          <span className="flex items-center gap-1">
+                            {repo.private ? (
+                              <Lock className="h-3 w-3" />
+                            ) : (
+                              <Globe className="h-3 w-3" />
+                            )}
+                            {repo.private ? 'Private' : 'Public'}
+                          </span>
+                        </StatusBadge>
+                      </td>
+
+                      <td className="px-3 py-3 text-secondary-foreground">
+                        {repo.language || '—'}
+                      </td>
+
+                      <td className="hidden px-3 py-3 font-mono text-[11px] text-secondary-foreground sm:table-cell">
+                        {repo.default_branch}
+                      </td>
+
+                      <td className="px-3 py-3 text-muted-foreground">
+                        {relativeTime(repo.updated_at)}
+                      </td>
+
+                      <td className="px-3 py-3">
+                        <div className="flex flex-col items-start gap-2">
+                          <button
+                            onClick={() => void handleFetchFiles(repo)}
+                            disabled={fetchingRepositoryId !== null}
+                            className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-sm bg-accent px-2.5 text-[11px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {fetchingRepositoryId === repo.id ? (
+                              <RefreshCw className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Download className="h-3 w-3" />
+                            )}
+
+                            {fetchingRepositoryId === repo.id
+                              ? 'Fetching...'
+                              : 'Fetch Files'}
+                          </button>
+
+                          <a
+                            href={repo.html_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[10px] text-accent hover:underline"
+                          >
+                            Open GitHub <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Panel>
+        </div>
+
+        {/* File fetching error */}
+        {fetchError && (
+          <div className="mt-5 flex items-start justify-between gap-3 rounded-sm border border-red-500/30 bg-red-500/10 px-3 py-3 text-[12px] text-red-400">
+            <p>{fetchError}</p>
+
+            <button
+              onClick={() => setFetchError(null)}
+              aria-label="Dismiss error"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Fetched repository files */}
+        {fetchResult && (
+          <div className="mt-5">
+            <Panel
+              title={`Fetched files — ${fetchResult.repository}`}
+              action={
+                <button
+                  onClick={() => {
+                    setFetchResult(null);
+                    setSelectedFile(null);
+                    setFileSearch('');
+                  }}
+                  className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  <X className="h-3 w-3" />
+                  Close
+                </button>
+              }
+              bodyClassName="p-3"
+            >
+              {/* Fetch statistics */}
+              <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {[
+                  {
+                    label: 'Total files',
+                    value: fetchResult.total_tree_entries,
+                  },
+                  {
+                    label: 'Eligible files',
+                    value: fetchResult.eligible_files,
+                  },
+                  {
+                    label: 'Fetched files',
+                    value: fetchResult.fetched_files,
+                  },
+                  {
+                    label: 'Skipped files',
+                    value: fetchResult.skipped_files,
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.label}
+                    className="rounded-sm border border-border bg-background p-3"
+                  >
+                    <p className="text-[10px] text-muted-foreground">
+                      {item.label}
+                    </p>
+                    <p className="mt-1 text-xl font-semibold text-foreground">
+                      {item.value}
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mb-4 flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
+                <span>
+                  Branch:{' '}
+                  <span className="font-mono text-secondary-foreground">
+                    {fetchResult.branch}
+                  </span>
+                </span>
+
+                <span>
+                  Content:{' '}
+                  <span className="text-secondary-foreground">
+                    {formatBytes(fetchResult.total_content_bytes)}
+                  </span>
+                </span>
+
+                {fetchResult.tree_truncated && (
+                  <span className="text-yellow-400">
+                    GitHub returned a truncated file tree.
+                  </span>
+                )}
+              </div>
+
+              {/* File explorer and preview */}
+              <div className="grid min-h-[420px] grid-cols-1 overflow-hidden rounded-sm border border-border lg:grid-cols-[280px_minmax(0,1fr)]">
+                {/* File list */}
+                <div className="flex min-h-[300px] flex-col border-b border-border bg-background lg:border-b-0 lg:border-r">
+                  <div className="border-b border-border p-2">
+                    <div className="flex h-8 items-center gap-2 rounded-sm border border-border bg-surface px-2">
+                      <Search className="h-3.5 w-3.5 text-muted-foreground" />
+
+                      <input
+                        value={fileSearch}
+                        onChange={(event) => setFileSearch(event.target.value)}
+                        placeholder="Search files..."
+                        className="min-w-0 flex-1 bg-transparent text-[11px] text-foreground outline-none placeholder:text-muted-foreground"
+                      />
+
+                      {fileSearch && (
+                        <button
+                          onClick={() => setFileSearch('')}
+                          aria-label="Clear search"
+                        >
+                          <X className="h-3 w-3 text-muted-foreground" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto">
+                    <div className="flex items-center gap-2 border-b border-border/60 px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      <Folder className="h-3 w-3" />
+                      Repository files
+                      <span className="ml-auto">
+                        {filteredFiles.length}
+                      </span>
+                    </div>
+
+                    {filteredFiles.length === 0 ? (
+                      <p className="px-3 py-6 text-center text-[11px] text-muted-foreground">
+                        No matching files found.
+                      </p>
+                    ) : (
+                      filteredFiles.map((file) => (
+                        <button
+                          key={file.path}
+                          onClick={() => setSelectedFile(file)}
+                          className={cn(
+                            'flex w-full items-center gap-2 border-b border-border/40 px-3 py-2 text-left text-[11px] transition-colors hover:bg-elevated',
+                            selectedFile?.path === file.path && 'bg-elevated text-accent'
+                          )}
+                        >
+                          <FileCode className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+
+                          <span className="min-w-0 flex-1 truncate font-mono">
+                            {file.path}
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                {/* Source preview */}
+                <div className="flex min-h-[300px] min-w-0 flex-col bg-[#0A0C0F]">
+                  {selectedFile ? (
+                    <>
+                      <div className="flex min-h-10 items-center justify-between gap-2 border-b border-border px-3">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <FileCode className="h-3.5 w-3.5 shrink-0 text-accent" />
+
+                          <span className="truncate font-mono text-[11px] text-secondary-foreground">
+                            {selectedFile.path}
+                          </span>
+                        </div>
+
+                        <span className="shrink-0 text-[10px] text-muted-foreground">
+                          {formatBytes(selectedFile.size)}
+                        </span>
+                      </div>
+
+                      <pre className="flex-1 overflow-auto p-4 font-mono text-[11px] leading-relaxed text-[#C9D1D9]">
+                        <code>{selectedFile.content}</code>
+                      </pre>
+                    </>
+                  ) : (
+                    <div className="flex flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
+                      <FileCode className="h-7 w-7 opacity-40" />
+                      <p className="text-[12px]">
+                        Select a file to preview its source code.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </Panel>
+          </div>
+        )}
+
+        {/* Connected DevSync repositories */}
+        <div className="mt-5">
+          <Panel
+            title="Connected DevSync repositories"
+            bodyClassName="overflow-x-auto"
+          >
+            {loading ? (
+              <div className="px-3 py-8 text-center text-[12px] text-muted-foreground">
+                Loading repositories...
+              </div>
+            ) : visible.length === 0 ? (
+              <EmptyState
+                icon={GitBranch}
+                title="No linked repositories"
+                description="Your synchronized GitHub repositories will appear here."
+              />
+            ) : (
+              <table className="w-full text-left text-[12px]">
+                <thead>
+                  <tr className="border-b border-border text-[10px] uppercase tracking-widest text-muted-foreground">
+                    <th className="px-3 py-2 font-medium">Repository</th>
+                    <th className="hidden px-3 py-2 font-medium md:table-cell">
+                      Project
+                    </th>
+                    <th className="px-3 py-2 font-medium">Language</th>
+                    <th className="hidden px-3 py-2 font-medium sm:table-cell">
+                      Default branch
+                    </th>
+                    <th className="px-3 py-2 font-medium">Last activity</th>
+                    <th className="px-3 py-2 font-medium">Status</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {visible.map((repository) => (
+                    <tr
+                      key={repository.id}
+                      onClick={() => setSelected(repository)}
+                      className={cn(
+                        'cursor-pointer border-b border-border/60 last:border-0 transition-colors hover:bg-elevated',
+                        selected?.id === repository.id && 'bg-elevated'
+                      )}
+                    >
+                      <td className="px-3 py-2.5 font-medium text-foreground">
+                        {repository.name}
+                      </td>
+
+                      <td className="hidden px-3 py-2.5 text-muted-foreground md:table-cell">
+                        {projectFor(repository)?.name ?? '—'}
+                      </td>
+
+                      <td className="px-3 py-2.5">
+                        <StatusBadge variant="muted">
+                          {repository.language || '—'}
+                        </StatusBadge>
+                      </td>
+
+                      <td className="hidden px-3 py-2.5 font-mono text-[11px] text-secondary-foreground sm:table-cell">
+                        {repository.default_branch}
+                      </td>
+
+                      <td className="max-w-[260px] px-3 py-2.5">
+                        <p className="truncate text-secondary-foreground">
+                          {repository.last_commit_message}
+                        </p>
+
+                        <p className="text-[10px] text-muted-foreground">
+                          {relativeTime(repository.last_commit_at)}
+                        </p>
+                      </td>
+
+                      <td className="px-3 py-2.5">
+                        <StatusBadge variant={STATUS_VARIANT[repository.status]}>
+                          {repository.status === 'syncing' && (
+                            <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                          )}
+
+                          {repository.status}
+                        </StatusBadge>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Panel>
+        </div>
+
+        {/* Repository details */}
+        {selected && (
+          <div className="mt-5">
+            <Panel
+              title={`Repository details — ${selected.name}`}
+              action={
+                <button
+                  onClick={() => setSelected(null)}
+                  className="text-[11px] text-muted-foreground hover:text-secondary-foreground"
+                >
+                  Close
+                </button>
+              }
+              bodyClassName="divide-y divide-border/60"
+            >
+              <div className="flex items-center gap-3 px-3 py-3">
+                <GitCommitHorizontal className="h-3.5 w-3.5 text-muted-foreground" />
+
+                <div>
+                  <p className="font-mono text-[12px] text-foreground">
+                    {selected.last_commit_message}
+                  </p>
+
+                  <p className="font-mono text-[10px] text-muted-foreground">
+                    {selected.default_branch} · repository activity
+                  </p>
+                </div>
+
+                <span className="ml-auto text-[11px] text-muted-foreground">
+                  {relativeTime(selected.last_commit_at)}
+                </span>
+              </div>
+
+              <p className="px-3 py-2 text-[11px] text-muted-foreground">
+                Live commit history will be added in the next integration
+                milestone.
+              </p>
+            </Panel>
+          </div>
+        )}
+      </PageBody>
+    </div>
+  );
 }
