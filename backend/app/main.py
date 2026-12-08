@@ -2,12 +2,15 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
+from app.api.code_indexing import router as code_indexing_router
+
 
 app = FastAPI(
     title="DevSync AI Engine",
     description="Generative AI and project intelligence backend for DevSync",
-    version="0.2.0",
+    version="0.3.0",
 )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -17,7 +20,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 app.include_router(router)
+app.include_router(code_indexing_router)
 
 
 @app.get("/")
