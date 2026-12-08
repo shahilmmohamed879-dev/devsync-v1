@@ -1,5 +1,15 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
+
 import { fetchData, type BackendStatus } from '@/lib/dataService';
+
 import type {
   ActivityEvent,
   DocFinding,
@@ -35,27 +45,60 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
   const [findings, setFindings] = useState<DocFinding[]>([]);
   const [memory, setMemory] = useState<MemoryEntry[]>([]);
+
   const [status, setStatus] = useState<BackendStatus>('loading');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
 
-  const load = async () => {
-    setLoading(true);
-    const { snapshot, status, error } = await fetchData();
-    setProjects(snapshot.projects);
-    setRepositories(snapshot.repositories);
-    setActivity(snapshot.activity);
-    setFindings(snapshot.findings);
-    setMemory(snapshot.memory);
-    setStatus(status);
-    setError(error);
-    setLoading(false);
-  };
+  // Load workspace data.
+  // Initial loading displays the application loading screen.
+  // Background refreshes update data without unmounting the current page.
+  const load = useCallback(async (initialLoad = false) => {
+    if (initialLoad) {
+      setLoading(true);
+    }
 
-  useEffect(() => {
-    void load();
+    try {
+      const {
+        snapshot,
+        status: backendStatus,
+        error: backendError,
+      } = await fetchData();
+
+      setProjects(snapshot.projects);
+      setRepositories(snapshot.repositories);
+      setActivity(snapshot.activity);
+      setFindings(snapshot.findings);
+      setMemory(snapshot.memory);
+
+      setStatus(backendStatus);
+      setError(backendError);
+    } catch (loadError) {
+      console.error('WORKSPACE DATA LOAD ERROR:', loadError);
+
+      setError(
+        loadError instanceof Error
+          ? loadError.message
+          : 'Unable to load workspace data.'
+      );
+    } finally {
+      if (initialLoad) {
+        setLoading(false);
+      }
+    }
   }, []);
+
+  // Load data once when the workspace provider mounts.
+  useEffect(() => {
+    void load(true);
+  }, [load]);
+
+  // Background refresh deliberately does not change loading.
+  const refresh = useCallback(async () => {
+    await load(false);
+  }, [load]);
 
   const value = useMemo<WorkspaceState>(
     () => ({
@@ -69,23 +112,61 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       error,
       activeProjectId,
       setActiveProjectId,
-      activeProject: projects.find((p) => p.id === activeProjectId) ?? null,
-      refresh: load,
-      addProject: (p) => setProjects((prev) => [p, ...prev]),
+
+      activeProject:
+        projects.find((project) => project.id === activeProjectId) ?? null,
+
+      refresh,
+
+      addProject: (project) =>
+        setProjects((previous) => [project, ...previous]),
+
       patchProject: (id, patch) =>
-        setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p))),
-      removeProject: (id) => setProjects((prev) => prev.filter((p) => p.id !== id)),
+        setProjects((previous) =>
+          previous.map((project) =>
+            project.id === id ? { ...project, ...patch } : project
+          )
+        ),
+
+      removeProject: (id) =>
+        setProjects((previous) =>
+          previous.filter((project) => project.id !== id)
+        ),
+
       patchFinding: (id, patch) =>
-        setFindings((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f))),
+        setFindings((previous) =>
+          previous.map((finding) =>
+            finding.id === id ? { ...finding, ...patch } : finding
+          )
+        ),
     }),
-    [projects, repositories, activity, findings, memory, status, loading, error, activeProjectId],
+    [
+      projects,
+      repositories,
+      activity,
+      findings,
+      memory,
+      status,
+      loading,
+      error,
+      activeProjectId,
+      refresh,
+    ]
   );
 
-  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+  return (
+    <WorkspaceContext.Provider value={value}>
+      {children}
+    </WorkspaceContext.Provider>
+  );
 }
 
 export function useWorkspace(): WorkspaceState {
-  const ctx = useContext(WorkspaceContext);
-  if (!ctx) throw new Error('useWorkspace must be used within WorkspaceProvider');
-  return ctx;
+  const context = useContext(WorkspaceContext);
+
+  if (!context) {
+    throw new Error('useWorkspace must be used within WorkspaceProvider');
+  }
+
+  return context;
 }
