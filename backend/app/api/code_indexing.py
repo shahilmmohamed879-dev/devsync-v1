@@ -1,12 +1,25 @@
+from datetime import datetime, timezone
+from uuid import UUID
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.services.code_indexer import index_file
+from app.services.code_indexer import (
+    index_file,
+    detect_language,
+)
+
+from app.services.code_persistence import (
+    CodePersistenceService,
+    CodePersistenceError,
+)
 
 
-router = APIRouter(prefix="/api/code", tags=["Code Indexing"])
+router = APIRouter(
+    prefix="/api/code",
+    tags=["Code Indexing"],
+)
 
 
 class CodeFile(BaseModel):
@@ -17,7 +30,14 @@ class CodeFile(BaseModel):
 
 
 class CodeIndexRequest(BaseModel):
-    files: list[CodeFile] = Field(min_length=1, max_length=50)
+    files: list[CodeFile] = Field(
+        min_length=1,
+        max_length=50,
+    )
+
+    repository_id: UUID | None = None
+    branch: str = "main"
+    commit_sha: str | None = None
 
 
 @router.post("/index")
@@ -34,34 +54,156 @@ def index_repository(request: CodeIndexRequest):
             detail="Repository content exceeds the 1 MB indexing limit.",
         )
 
-    results = []
-    skipped_files = []
+    persistence = None
+    job_id = None
 
-    for file in request.files:
+    if request.repository_id:
 
         try:
-            chunks = index_file(
-                file.path,
-                file.content,
+            persistence = CodePersistenceService()
+
+            job_id = persistence.create_job(
+                repository_id=str(request.repository_id),
+                branch=request.branch,
+                commit_sha=request.commit_sha,
+                total_files=len(request.files),
             )
 
-            if not chunks:
-                skipped_files.append(file.path)
-                continue
-
-            results.extend(chunks)
-
-        except Exception as error:
+        except CodePersistenceError as error:
             raise HTTPException(
-                status_code=500,
-                detail=f"Failed to index {file.path}: {str(error)}",
+                status_code=502,
+                detail=str(error),
             )
+
+    results = []
+    skipped_files = []
+    failed_files = []
+
+    processed_files = 0
+    indexed_files = 0
+    persisted_chunks = 0
+
+    try:
+
+        for file in request.files:
+
+            try:
+
+                chunks = index_file(
+                    file.path,
+                    file.content,
+                )
+
+                language = detect_language(file.path)
+
+                if persistence:
+
+                    status = "indexed" if chunks else "skipped"
+
+                    saved_file = persistence.save_file(
+                        repository_id=str(request.repository_id),
+                        file_path=file.path,
+                        language=language,
+                        github_sha=file.sha,
+                        content=file.content,
+                        commit_sha=request.commit_sha,
+                        status=status,
+                    )
+
+                    if not chunks:
+                        skipped_files.append(file.path)
+                        processed_files += 1
+                        continue
+
+                    if saved_file["changed"]:
+
+                        persisted_chunks += persistence.replace_chunks(
+                            file_id=saved_file["file_id"],
+                            repository_id=str(request.repository_id),
+                            chunks=chunks,
+                        )
+
+                    else:
+                        skipped_files.append(file.path)
+
+                elif not chunks:
+
+                    skipped_files.append(file.path)
+                    processed_files += 1
+                    continue
+
+                results.extend(chunks)
+
+                indexed_files += 1
+                processed_files += 1
+
+            except Exception as error:
+
+                failed_files.append({
+                    "file_path": file.path,
+                    "error": str(error),
+                })
+
+                processed_files += 1
+
+        if persistence and job_id:
+
+            final_status = (
+                "failed"
+                if failed_files and not indexed_files
+                else "completed"
+            )
+
+            persistence.update_job(
+                job_id,
+                {
+                    "status": final_status,
+                    "processed_files": processed_files,
+                    "failed_files": len(failed_files),
+                    "skipped_files": len(skipped_files),
+                    "completed_at": datetime.now(
+                        timezone.utc
+                    ).isoformat(),
+                },
+            )
+
+    except Exception as error:
+
+        if persistence and job_id:
+
+            try:
+                persistence.update_job(
+                    job_id,
+                    {
+                        "status": "failed",
+                        "processed_files": processed_files,
+                        "failed_files": len(failed_files) + 1,
+                        "error_message": str(error),
+                        "completed_at": datetime.now(
+                            timezone.utc
+                        ).isoformat(),
+                    },
+                )
+            except Exception:
+                pass
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(error),
+        )
 
     return {
-        "success": True,
+        "success": len(failed_files) == 0,
+        "repository_id": (
+            str(request.repository_id)
+            if request.repository_id else None
+        ),
+        "job_id": job_id,
         "total_files": len(request.files),
-        "indexed_files": len(request.files) - len(skipped_files),
+        "indexed_files": indexed_files,
         "skipped_files": skipped_files,
+        "failed_files": failed_files,
         "total_chunks": len(results),
+        "persisted_chunks": persisted_chunks,
         "chunks": results,
     }
