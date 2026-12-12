@@ -3,12 +3,16 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
 from app.api.code_indexing import router as code_indexing_router
+from app.api.code_search import router as code_search_router
+from app.api.code_rag import router as code_rag_router
+from app.api.memory import router as memory_router
+from app.api.memory_analysis import router as memory_analysis_router
 
 
 app = FastAPI(
     title="DevSync AI Engine",
     description="Generative AI and project intelligence backend for DevSync",
-    version="0.3.0",
+    version="0.7.0",
 )
 
 
@@ -23,6 +27,10 @@ app.add_middleware(
 
 app.include_router(router)
 app.include_router(code_indexing_router)
+app.include_router(code_search_router)
+app.include_router(code_rag_router)
+app.include_router(memory_router)
+app.include_router(memory_analysis_router)
 
 
 @app.get("/")
