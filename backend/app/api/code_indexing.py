@@ -1,6 +1,5 @@
 from datetime import datetime, timezone
 from uuid import UUID
-from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -8,6 +7,11 @@ from pydantic import BaseModel, Field
 from app.services.code_indexer import (
     index_file,
     detect_language,
+)
+
+from app.services.embedding_service import (
+    get_embedding_service,
+    MODEL_NAME,
 )
 
 from app.services.code_persistence import (
@@ -58,7 +62,6 @@ def index_repository(request: CodeIndexRequest):
     job_id = None
 
     if request.repository_id:
-
         try:
             persistence = CodePersistenceService()
 
@@ -82,13 +85,12 @@ def index_repository(request: CodeIndexRequest):
     processed_files = 0
     indexed_files = 0
     persisted_chunks = 0
+    embedded_chunks = 0
 
     try:
-
         for file in request.files:
 
             try:
-
                 chunks = index_file(
                     file.path,
                     file.content,
@@ -96,9 +98,30 @@ def index_repository(request: CodeIndexRequest):
 
                 language = detect_language(file.path)
 
+                if not chunks:
+
+                    if persistence:
+                        persistence.save_file(
+                            repository_id=str(request.repository_id),
+                            file_path=file.path,
+                            language=language,
+                            github_sha=file.sha,
+                            content=file.content,
+                            commit_sha=request.commit_sha,
+                            status="skipped",
+                        )
+
+                    skipped_files.append(file.path)
+                    processed_files += 1
+                    continue
+
                 if persistence:
 
-                    status = "indexed" if chunks else "skipped"
+                    embedding_service = get_embedding_service()
+
+                    embeddings = embedding_service.generate_embeddings(
+                        [chunk["content"] for chunk in chunks]
+                    )
 
                     saved_file = persistence.save_file(
                         repository_id=str(request.repository_id),
@@ -107,30 +130,23 @@ def index_repository(request: CodeIndexRequest):
                         github_sha=file.sha,
                         content=file.content,
                         commit_sha=request.commit_sha,
-                        status=status,
+                        status="indexed",
                     )
 
-                    if not chunks:
-                        skipped_files.append(file.path)
-                        processed_files += 1
-                        continue
+                    # Always synchronize chunks and embeddings.
+                    # This also repairs previously saved chunks
+                    # that have missing embeddings.
 
-                    if saved_file["changed"]:
+                    persisted = persistence.replace_chunks(
+                        file_id=saved_file["file_id"],
+                        repository_id=str(request.repository_id),
+                        chunks=chunks,
+                        embeddings=embeddings,
+                        embedding_model=MODEL_NAME,
+                    )
 
-                        persisted_chunks += persistence.replace_chunks(
-                            file_id=saved_file["file_id"],
-                            repository_id=str(request.repository_id),
-                            chunks=chunks,
-                        )
-
-                    else:
-                        skipped_files.append(file.path)
-
-                elif not chunks:
-
-                    skipped_files.append(file.path)
-                    processed_files += 1
-                    continue
+                    persisted_chunks += persisted
+                    embedded_chunks += persisted
 
                 results.extend(chunks)
 
@@ -184,6 +200,7 @@ def index_repository(request: CodeIndexRequest):
                         ).isoformat(),
                     },
                 )
+
             except Exception:
                 pass
 
@@ -205,5 +222,7 @@ def index_repository(request: CodeIndexRequest):
         "failed_files": failed_files,
         "total_chunks": len(results),
         "persisted_chunks": persisted_chunks,
+        "embedded_chunks": embedded_chunks,
+        "embedding_model": MODEL_NAME if persistence else None,
         "chunks": results,
     }
