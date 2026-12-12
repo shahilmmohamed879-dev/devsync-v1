@@ -1,6 +1,5 @@
 import hashlib
 from pathlib import Path
-from typing import Any
 
 from tree_sitter_language_pack import get_parser
 
@@ -13,18 +12,6 @@ LANGUAGE_MAP = {
     ".tsx": "tsx",
 }
 
-SYMBOL_TYPES = {
-    "function_definition": "function",
-    "class_definition": "class",
-    "function_declaration": "function",
-    "generator_function_declaration": "function",
-    "class_declaration": "class",
-    "method_definition": "method",
-    "interface_declaration": "interface",
-    "type_alias_declaration": "type",
-    "enum_declaration": "enum",
-}
-
 MAX_CHUNK_LINES = 100
 CHUNK_OVERLAP = 15
 
@@ -34,145 +21,139 @@ def detect_language(file_path: str) -> str:
     return LANGUAGE_MAP.get(extension, "unknown")
 
 
-def calculate_hash(content: str) -> str:
+def content_hash(content: str) -> str:
     return hashlib.sha256(
         content.encode("utf-8")
     ).hexdigest()
 
 
-def split_large_symbol(
-    content: str,
-    start_line: int,
-    max_lines: int = MAX_CHUNK_LINES,
-) -> list[dict[str, Any]]:
-
-    lines = content.splitlines()
-    chunks = []
-
-    position = 0
-
-    while position < len(lines):
-        end = min(position + max_lines, len(lines))
-
-        chunk_content = "\n".join(lines[position:end])
-
-        chunks.append({
-            "content": chunk_content,
-            "start_line": start_line + position,
-            "end_line": start_line + end - 1,
-        })
-
-        if end >= len(lines):
-            break
-
-        position = end - CHUNK_OVERLAP
-
-    return chunks
-
-
-def fallback_chunk(
-    content: str,
-    max_lines: int = MAX_CHUNK_LINES,
-) -> list[dict[str, Any]]:
-
-    return split_large_symbol(content, 1, max_lines)
-
-
-def extract_symbols(
-    source: bytes,
-    parser: Any,
-) -> list[dict[str, Any]]:
-
-    tree = parser.parse(source)
-    root = tree.root_node
-
+def extract_symbols(node, source_bytes, language):
     symbols = []
 
-    def traverse(node: Any) -> None:
-        node_type = node.type
+    symbol_types = {
+        "function_definition": "function",
+        "function_declaration": "function",
+        "method_definition": "method",
+        "class_definition": "class",
+        "class_declaration": "class",
+        "interface_declaration": "interface",
+        "type_alias_declaration": "type",
+        "enum_declaration": "enum",
+    }
 
-        if node_type in SYMBOL_TYPES:
-            name_node = node.child_by_field_name("name")
-
-            if name_node is not None:
-                symbol_name = source[
-                    name_node.start_byte:name_node.end_byte
-                ].decode("utf-8", errors="replace")
-
-                symbol_content = source[
-                    node.start_byte:node.end_byte
-                ].decode("utf-8", errors="replace")
-
-                symbols.append({
-                    "symbol_name": symbol_name,
-                    "symbol_type": SYMBOL_TYPES[node_type],
-                    "start_line": node.start_point.row + 1,
-                    "content": symbol_content,
-                })
+    if node.type in symbol_types:
+        name = None
 
         for child in node.children:
-            traverse(child)
+            if child.type in (
+                "identifier",
+                "property_identifier",
+                "type_identifier",
+            ):
+                name = source_bytes[
+                    child.start_byte:child.end_byte
+                ].decode("utf-8", errors="replace")
+                break
 
-    traverse(root)
+        if name:
+            content = source_bytes[
+                node.start_byte:node.end_byte
+            ].decode("utf-8", errors="replace")
+
+            symbols.append({
+                "symbol_name": name,
+                "symbol_type": symbol_types[node.type],
+                "start_line": node.start_point.row + 1,
+                "end_line": node.end_point.row + 1,
+                "content": content,
+                "language": language,
+            })
+
+    for child in node.children:
+        symbols.extend(
+            extract_symbols(child, source_bytes, language)
+        )
 
     return symbols
 
 
-def index_file(
-    file_path: str,
-    content: str,
-) -> list[dict[str, Any]]:
+def create_chunks(file_path, content, symbols, language):
+    lines = content.splitlines()
+    chunks = []
 
+    if symbols:
+        for symbol in symbols:
+            chunks.append({
+                "chunk_index": len(chunks),
+                "chunk_type": "symbol",
+                "symbol_name": symbol["symbol_name"],
+                "symbol_type": symbol["symbol_type"],
+                "language": language,
+                "start_line": symbol["start_line"],
+                "end_line": symbol["end_line"],
+                "content": symbol["content"],
+                "content_hash": content_hash(
+                    symbol["content"]
+                ),
+            })
+
+    else:
+        start = 0
+
+        while start < len(lines):
+            end = min(
+                start + MAX_CHUNK_LINES,
+                len(lines),
+            )
+
+            chunk_content = "\n".join(
+                lines[start:end]
+            )
+
+            if chunk_content.strip():
+                chunks.append({
+                    "chunk_index": len(chunks),
+                    "chunk_type": "file",
+                    "symbol_name": None,
+                    "symbol_type": None,
+                    "language": language,
+                    "start_line": start + 1,
+                    "end_line": end,
+                    "content": chunk_content,
+                    "content_hash": content_hash(
+                        chunk_content
+                    ),
+                })
+
+            if end >= len(lines):
+                break
+
+            start = end - CHUNK_OVERLAP
+
+    return chunks
+
+
+def index_file(file_path: str, content: str):
     language = detect_language(file_path)
 
     if language == "unknown":
         return []
 
-    source = content.encode("utf-8")
+    source_bytes = content.encode("utf-8")
 
-    try:
-        parser = get_parser(language)
-        symbols = extract_symbols(source, parser)
-    except Exception:
-        symbols = []
+    parser = get_parser(language)
 
-    chunks = []
+    tree = parser.parse(source_bytes)
 
-    if symbols:
-        for symbol in symbols:
-            symbol_chunks = split_large_symbol(
-                symbol["content"],
-                symbol["start_line"],
-            )
+    symbols = extract_symbols(
+        tree.root_node,
+        source_bytes,
+        language,
+    )
 
-            for part in symbol_chunks:
-                chunks.append({
-                    "file_path": file_path,
-                    "language": language,
-                    "chunk_type": "symbol",
-                    "symbol_name": symbol["symbol_name"],
-                    "symbol_type": symbol["symbol_type"],
-                    "start_line": part["start_line"],
-                    "end_line": part["end_line"],
-                    "content": part["content"],
-                    "content_hash": calculate_hash(part["content"]),
-                })
-
-    else:
-        for part in fallback_chunk(content):
-            chunks.append({
-                "file_path": file_path,
-                "language": language,
-                "chunk_type": "code",
-                "symbol_name": None,
-                "symbol_type": None,
-                "start_line": part["start_line"],
-                "end_line": part["end_line"],
-                "content": part["content"],
-                "content_hash": calculate_hash(part["content"]),
-            })
-
-    for index, chunk in enumerate(chunks):
-        chunk["chunk_index"] = index
-
-    return chunks
+    return create_chunks(
+        file_path,
+        content,
+        symbols,
+        language,
+    )
