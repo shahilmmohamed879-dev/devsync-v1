@@ -11,11 +11,19 @@ import {
   Search,
   X,
   Download,
+  Layers,
 } from 'lucide-react';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 
-import { useWorkspace } from '@/contexts/WorkspaceContext';
+import {
+  useWorkspace,
+  type GitHubRepository,
+  type GitHubResponse,
+  type RepositoryFile,
+  type FetchFilesResponse,
+  type CodeIndexResponse,
+} from '@/contexts/WorkspaceContext';
 import { PageHeader, PageBody } from '@/components/layout/PageHeader';
 import { Panel, EmptyState } from '@/components/common/Panel';
 import { StatusBadge } from '@/components/common/StatusBadge';
@@ -23,49 +31,6 @@ import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { syncGitHubRepositories } from '@/lib/dataService';
 import type { Repository } from '@/types';
-
-interface GitHubRepository {
-  id: number;
-  name: string;
-  full_name: string;
-  description: string | null;
-  html_url: string;
-  private: boolean;
-  language: string | null;
-  default_branch: string;
-  updated_at: string;
-}
-
-interface GitHubResponse {
-  connected: boolean;
-  user: {
-    login: string;
-    name: string | null;
-    avatar_url: string;
-    html_url: string;
-  };
-  repositories: GitHubRepository[];
-}
-
-interface RepositoryFile {
-  path: string;
-  sha: string;
-  size: number;
-  content: string;
-}
-
-interface FetchFilesResponse {
-  success: boolean;
-  repository: string;
-  branch: string;
-  total_tree_entries: number;
-  eligible_files: number;
-  fetched_files: number;
-  skipped_files: number;
-  tree_truncated: boolean;
-  total_content_bytes: number;
-  files: RepositoryFile[];
-}
 
 type StoredRepository = Repository & {
   github_id?: number;
@@ -90,27 +55,43 @@ export default function RepositoriesPage() {
     activeProject,
     loading,
     refresh,
+    selected,
+    setSelected,
+    githubRepos,
+    setGithubRepos,
+    githubUser,
+    setGithubUser,
+    tokenInput,
+    setTokenInput,
+    githubConnected,
+    setGithubConnected,
+    fetchingRepos,
+    setFetchingRepos,
+    connecting,
+    setConnecting,
+    connectionError,
+    setConnectionError,
+    successMessage,
+    setSuccessMessage,
+    fetchingRepositoryId,
+    setFetchingRepositoryId,
+    fetchResult,
+    setFetchResult,
+    fetchError,
+    setFetchError,
+    selectedFile,
+    setSelectedFile,
+    fileSearch,
+    setFileSearch,
+    selectedGitHubRepo,
+    setSelectedGitHubRepo,
+    indexingRepository,
+    setIndexingRepository,
+    indexError,
+    setIndexError,
+    indexResult,
+    setIndexResult,
   } = useWorkspace();
-
-  const [selected, setSelected] = useState<Repository | null>(null);
-
-  const [githubRepos, setGithubRepos] = useState<GitHubRepository[]>([]);
-  const [githubUser, setGithubUser] = useState('');
-  const [tokenInput, setTokenInput] = useState('');
-
-  const [githubConnected, setGithubConnected] = useState(false);
-  const [fetchingRepos, setFetchingRepos] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-
-  const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
-
-  // Repository file fetching state.
-  const [fetchingRepositoryId, setFetchingRepositoryId] = useState<number | null>(null);
-  const [fetchResult, setFetchResult] = useState<FetchFilesResponse | null>(null);
-  const [fetchError, setFetchError] = useState<string | null>(null);
-  const [selectedFile, setSelectedFile] = useState<RepositoryFile | null>(null);
-  const [fileSearch, setFileSearch] = useState('');
 
   // Restore previously synchronized repositories from Supabase.
   useEffect(() => {
@@ -265,6 +246,9 @@ export default function RepositoriesPage() {
     setFetchResult(null);
     setSelectedFile(null);
     setFileSearch('');
+    setSelectedGitHubRepo(repo);
+    setIndexError(null);
+    setIndexResult(null);
 
     try {
       const [owner, repositoryName] = repo.full_name.split('/');
@@ -317,6 +301,75 @@ export default function RepositoriesPage() {
       );
     } finally {
       setFetchingRepositoryId(null);
+    }
+  };
+
+  // Send the fetched source files to the FastAPI code-indexing engine.
+  const handleIndexRepository = async () => {
+    if (!fetchResult || !selectedGitHubRepo) {
+      setIndexError('Fetch repository files before starting code indexing.');
+      return;
+    }
+
+    const storedRepository = repositories.find(
+      (repository) =>
+        (repository as StoredRepository).github_id === selectedGitHubRepo.id
+    );
+
+    if (!storedRepository) {
+      setIndexError(
+        'This GitHub repository is not synchronized with DevSync. Reconnect and Sync GitHub, then fetch its files again.'
+      );
+      return;
+    }
+
+    if (fetchResult.files.length === 0) {
+      setIndexError('No source files are available to index.');
+      return;
+    }
+
+    setIndexingRepository(true);
+    setIndexError(null);
+    setIndexResult(null);
+
+    try {
+      const response = await fetch('http://localhost:8000/api/code/index', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          repository_id: storedRepository.id,
+          branch: fetchResult.branch,
+          files: fetchResult.files.map((file) => ({
+            path: file.path,
+            content: file.content,
+            sha: file.sha,
+            size: file.size,
+          })),
+        }),
+      });
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          typeof result.detail === 'string'
+            ? result.detail
+            : 'Code indexing failed. Check the FastAPI logs for details.'
+        );
+      }
+
+      setIndexResult(result as CodeIndexResponse);
+    } catch (error) {
+      console.error('CODE INDEXING ERROR:', error);
+      setIndexError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to index this repository.'
+      );
+    } finally {
+      setIndexingRepository(false);
     }
   };
 
@@ -508,7 +561,7 @@ export default function RepositoriesPage() {
                       </td>
 
                       <td className="px-3 py-3 text-secondary-foreground">
-                        {repo.language || '—'}
+                        {repo.language || 'â€”'}
                       </td>
 
                       <td className="hidden px-3 py-3 font-mono text-[11px] text-secondary-foreground sm:table-cell">
@@ -573,7 +626,7 @@ export default function RepositoriesPage() {
         {fetchResult && (
           <div className="mt-5">
             <Panel
-              title={`Fetched files — ${fetchResult.repository}`}
+              title={`Fetched files â€” ${fetchResult.repository}`}
               action={
                 <button
                   onClick={() => {
@@ -622,6 +675,79 @@ export default function RepositoriesPage() {
                   </div>
                 ))}
               </div>
+
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-[11px] text-muted-foreground">
+                  Index fetched source files into DevSync project intelligence.
+                </div>
+
+                <button
+                  onClick={() => void handleIndexRepository()}
+                  disabled={indexingRepository || fetchingRepositoryId !== null || fetchResult.files.length === 0}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-sm bg-accent px-3 text-[11px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {indexingRepository ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Layers className="h-3.5 w-3.5" />
+                  )}
+                  {indexingRepository ? 'Indexing repository...' : 'Index Repository'}
+                </button>
+              </div>
+
+              {indexError && (
+                <div className="mb-4 rounded-sm border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] text-red-400">
+                  {indexError}
+                </div>
+              )}
+
+              {indexResult && (
+                <div className="mb-4 rounded-sm border border-green-500/30 bg-green-500/5 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[12px] font-medium text-green-400">
+                      Repository indexing completed
+                    </p>
+                    {indexResult.job_id && (
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        Job {indexResult.job_id}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {[
+                      { label: 'Indexed files', value: indexResult.indexed_files },
+                      { label: 'Total chunks', value: indexResult.total_chunks },
+                      { label: 'Persisted chunks', value: indexResult.persisted_chunks },
+                      { label: 'Failed files', value: indexResult.failed_files.length },
+                    ].map((item) => (
+                      <div
+                        key={item.label}
+                        className="rounded-sm border border-border bg-background p-2.5"
+                      >
+                        <p className="text-[10px] text-muted-foreground">
+                          {item.label}
+                        </p>
+                        <p className="mt-1 text-lg font-semibold text-foreground">
+                          {item.value}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {indexResult.skipped_files.length > 0 && (
+                    <p className="mt-2 text-[10px] text-yellow-400">
+                      Skipped files: {indexResult.skipped_files.length}
+                    </p>
+                  )}
+
+                  {indexResult.failed_files.length > 0 && (
+                    <div className="mt-2 text-[10px] text-red-400">
+                      Failed files: {indexResult.failed_files.join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="mb-4 flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
                 <span>
@@ -789,12 +915,12 @@ export default function RepositoriesPage() {
                       </td>
 
                       <td className="hidden px-3 py-2.5 text-muted-foreground md:table-cell">
-                        {projectFor(repository)?.name ?? '—'}
+                        {projectFor(repository)?.name ?? 'â€”'}
                       </td>
 
                       <td className="px-3 py-2.5">
                         <StatusBadge variant="muted">
-                          {repository.language || '—'}
+                          {repository.language || 'â€”'}
                         </StatusBadge>
                       </td>
 
@@ -833,7 +959,7 @@ export default function RepositoriesPage() {
         {selected && (
           <div className="mt-5">
             <Panel
-              title={`Repository details — ${selected.name}`}
+              title={`Repository details â€” ${selected.name}`}
               action={
                 <button
                   onClick={() => setSelected(null)}
@@ -853,7 +979,7 @@ export default function RepositoriesPage() {
                   </p>
 
                   <p className="font-mono text-[10px] text-muted-foreground">
-                    {selected.default_branch} · repository activity
+                    {selected.default_branch} Â· repository activity
                   </p>
                 </div>
 
