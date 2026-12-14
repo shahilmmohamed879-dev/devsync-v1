@@ -46,11 +46,22 @@ interface ChatResponse {
 
 interface RagResponse {
   success: boolean;
+  question: string;
   answer: string;
   model: string;
   embedding_model: string;
   retrieved_chunks: number;
+  retrieved_memories: number;
+  retrieved_history_messages: number;
+  conversation_id: string | null;
   sources: Source[];
+  memory_sources: {
+    id: string;
+    category: string;
+    title: string;
+    created_at: string;
+    similarity: number;
+  }[];
 }
 
 const API_URL = (
@@ -75,6 +86,7 @@ export default function AssistantPage() {
   const {
     activeProject,
     repositories,
+    loading: workspaceLoading,
   } = useWorkspace();
 
   const {
@@ -103,15 +115,11 @@ export default function AssistantPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  // Show ALL connected repositories.
+  // Do not filter repositories using activeProject.
   const availableRepositories = useMemo(
-    () =>
-      activeProject
-        ? repositories.filter(
-            (repository) =>
-              repository.project_id === activeProject.id,
-          )
-        : repositories,
-    [repositories, activeProject],
+    () => repositories,
+    [repositories],
   );
 
   const selectedRepository = availableRepositories.find(
@@ -143,18 +151,39 @@ export default function AssistantPage() {
   }, [activeConversation]);
 
   // Keep repository selection valid.
+  // Wait until WorkspaceContext finishes loading before validating.
+  // This prevents restored repository selections from being cleared.
 
   useEffect(() => {
-    if (
-      !availableRepositories.some(
-        (repository) => repository.id === selectedRepositoryId,
-      )
-    ) {
-      setSelectedRepositoryId(
-        availableRepositories[0]?.id ?? '',
-      );
+    if (workspaceLoading) return;
+
+    const selectedExists = availableRepositories.some(
+      (repository) => repository.id === selectedRepositoryId,
+    );
+
+    if (selectedExists) return;
+
+    const conversationRepositoryId =
+      activeConversation?.repository_id ?? '';
+
+    const restoredRepositoryExists = availableRepositories.some(
+      (repository) => repository.id === conversationRepositoryId,
+    );
+
+    if (restoredRepositoryExists) {
+      setSelectedRepositoryId(conversationRepositoryId);
+      return;
     }
-  }, [availableRepositories, selectedRepositoryId]);
+
+    setSelectedRepositoryId(
+      availableRepositories[0]?.id ?? '',
+    );
+  }, [
+    workspaceLoading,
+    availableRepositories,
+    selectedRepositoryId,
+    activeConversation?.repository_id,
+  ]);
 
   // Auto-scroll when messages change.
 
@@ -272,7 +301,11 @@ export default function AssistantPage() {
       if (
         !conversationId ||
         activeConversation?.mode !== mode ||
-        activeConversation.project_id !== (activeProject?.id ?? null)
+        activeConversation.project_id !== (activeProject?.id ?? null) ||
+        (
+          mode === 'repository' &&
+          activeConversation.repository_id !== selectedRepositoryId
+        )
       ) {
         const conversation = await startConversation({
           projectId: activeProject?.id ?? null,
@@ -300,6 +333,8 @@ export default function AssistantPage() {
       let assistantSources: Source[] = [];
 
       if (mode === 'repository') {
+        // Repository RAG with conversation awareness.
+
         const response = await fetch(`${API_URL}/api/code/ask`, {
           method: 'POST',
           headers: {
@@ -308,6 +343,7 @@ export default function AssistantPage() {
           body: JSON.stringify({
             question: content,
             repository_id: selectedRepositoryId,
+            conversation_id: conversationId,
             match_count: 5,
           }),
         });
@@ -324,8 +360,9 @@ export default function AssistantPage() {
 
         assistantContent = result.answer;
         assistantSources = result.sources ?? [];
+
       } else {
-        // Reconstruct conversation history for Gemini.
+        // Reconstruct conversation history for general Gemini chat.
 
         const history = [
           ...messages.map((message) => ({
@@ -380,6 +417,7 @@ export default function AssistantPage() {
         },
         conversationId,
       );
+
     } catch (err) {
       setError(
         err instanceof Error
@@ -623,12 +661,18 @@ export default function AssistantPage() {
                       onChange={(event) =>
                         setSelectedRepositoryId(event.target.value)
                       }
-                      disabled={loading || availableRepositories.length === 0}
+                      disabled={
+                        loading ||
+                        workspaceLoading ||
+                        availableRepositories.length === 0
+                      }
                       className="min-w-0 flex-1 rounded-md border border-[#292F36] bg-[#171B20] px-3 py-2 text-xs text-[#F1F3F5] outline-none focus:border-[#7C9EFF]/60 disabled:opacity-50"
                     >
                       {availableRepositories.length === 0 && (
                         <option value="">
-                          No connected repositories
+                          {workspaceLoading
+                            ? 'Loading repositories...'
+                            : 'No connected repositories'}
                         </option>
                       )}
 
