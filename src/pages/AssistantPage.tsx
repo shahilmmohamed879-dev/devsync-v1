@@ -104,10 +104,7 @@ export default function AssistantPage() {
   } = useChat();
 
   const [mode, setMode] = useState<ChatMode>('general');
-
-  const [selectedRepositoryId, setSelectedRepositoryId] =
-    useState('');
-
+  const [selectedRepositoryId, setSelectedRepositoryId] = useState('');
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -115,8 +112,7 @@ export default function AssistantPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // Show ALL connected repositories.
-  // Do not filter repositories using activeProject.
+  // Display every connected repository, regardless of active project.
   const availableRepositories = useMemo(
     () => repositories,
     [repositories],
@@ -126,8 +122,7 @@ export default function AssistantPage() {
     (repository) => repository.id === selectedRepositoryId,
   );
 
-  // Load conversations for the selected project.
-
+  // Load conversations for the active project.
   useEffect(() => {
     void loadConversations(activeProject?.id ?? null).catch((err) => {
       setError(
@@ -139,21 +134,16 @@ export default function AssistantPage() {
   }, [activeProject?.id, loadConversations]);
 
   // Restore mode and repository when switching conversations.
-
   useEffect(() => {
-    if (activeConversation) {
-      setMode(activeConversation.mode);
+    if (!activeConversation) return;
 
-      setSelectedRepositoryId(
-        activeConversation.repository_id ?? '',
-      );
-    }
+    setMode(activeConversation.mode);
+    setSelectedRepositoryId(
+      activeConversation.repository_id ?? '',
+    );
   }, [activeConversation]);
 
-  // Keep repository selection valid.
-  // Wait until WorkspaceContext finishes loading before validating.
-  // This prevents restored repository selections from being cleared.
-
+  // Validate repository selection only after workspace loading finishes.
   useEffect(() => {
     if (workspaceLoading) return;
 
@@ -185,8 +175,7 @@ export default function AssistantPage() {
     activeConversation?.repository_id,
   ]);
 
-  // Auto-scroll when messages change.
-
+  // Automatically scroll to the latest message.
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({
       behavior: 'smooth',
@@ -194,9 +183,16 @@ export default function AssistantPage() {
   }, [messages, loading]);
 
   // Create a new conversation.
-
   async function handleNewChat(nextMode: ChatMode = 'general') {
     if (loading) return;
+
+    if (
+      nextMode === 'repository' &&
+      !selectedRepositoryId
+    ) {
+      setError('Select a repository before starting a repository conversation.');
+      return;
+    }
 
     try {
       setError('');
@@ -207,7 +203,7 @@ export default function AssistantPage() {
         projectId: activeProject?.id ?? null,
         repositoryId:
           nextMode === 'repository'
-            ? selectedRepositoryId || null
+            ? selectedRepositoryId
             : null,
         mode: nextMode,
       });
@@ -221,7 +217,6 @@ export default function AssistantPage() {
   }
 
   // Switch conversation.
-
   async function handleSelectConversation(id: string) {
     if (loading || id === activeConversationId) return;
 
@@ -240,7 +235,6 @@ export default function AssistantPage() {
   }
 
   // Delete conversation.
-
   async function handleDeleteConversation(
     event: React.MouseEvent,
     id: string,
@@ -257,7 +251,6 @@ export default function AssistantPage() {
 
     try {
       await removeConversation(id);
-
       setError('');
 
       if (id === activeConversationId) {
@@ -273,7 +266,6 @@ export default function AssistantPage() {
   }
 
   // Send a message.
-
   async function sendMessage(
     event?: FormEvent<HTMLFormElement>,
     suggestedMessage?: string,
@@ -284,7 +276,10 @@ export default function AssistantPage() {
 
     if (!content || loading) return;
 
-    if (mode === 'repository' && !selectedRepositoryId) {
+    if (
+      mode === 'repository' &&
+      !selectedRepositoryId
+    ) {
       setError('Select a repository before asking code questions.');
       return;
     }
@@ -296,8 +291,7 @@ export default function AssistantPage() {
     let conversationId = activeConversationId;
 
     try {
-      // Create a conversation automatically if necessary.
-
+      // Create a conversation automatically when required.
       if (
         !conversationId ||
         activeConversation?.mode !== mode ||
@@ -320,7 +314,6 @@ export default function AssistantPage() {
       }
 
       // Persist the user message.
-
       await addMessage(
         {
           role: 'user',
@@ -334,7 +327,6 @@ export default function AssistantPage() {
 
       if (mode === 'repository') {
         // Repository RAG with conversation awareness.
-
         const response = await fetch(`${API_URL}/api/code/ask`, {
           method: 'POST',
           headers: {
@@ -360,10 +352,8 @@ export default function AssistantPage() {
 
         assistantContent = result.answer;
         assistantSources = result.sources ?? [];
-
       } else {
         // Reconstruct conversation history for general Gemini chat.
-
         const history = [
           ...messages.map((message) => ({
             role: message.role,
@@ -408,7 +398,6 @@ export default function AssistantPage() {
       }
 
       // Persist the AI response and its sources.
-
       await addMessage(
         {
           role: 'assistant',
@@ -417,7 +406,6 @@ export default function AssistantPage() {
         },
         conversationId,
       );
-
     } catch (err) {
       setError(
         err instanceof Error
@@ -465,13 +453,10 @@ export default function AssistantPage() {
 
       <PageBody>
         <div className="mx-auto flex h-full min-h-[600px] w-full max-w-7xl flex-col">
-
           <div className="flex min-h-0 flex-1 gap-4">
 
             {/* Conversation History */}
-
             <aside className="hidden w-64 shrink-0 flex-col border-r border-[#292F36] pr-4 md:flex">
-
               <button
                 type="button"
                 onClick={() => void handleNewChat('general')}
@@ -493,7 +478,6 @@ export default function AssistantPage() {
               </div>
 
               <div className="flex-1 space-y-1 overflow-y-auto">
-
                 {loadingConversations && (
                   <div className="flex items-center gap-2 px-2 py-3 text-xs text-[#69727D]">
                     <LoaderCircle size={13} className="animate-spin" />
@@ -550,7 +534,6 @@ export default function AssistantPage() {
                     </span>
                   </button>
                 ))}
-
               </div>
 
               <div className="border-t border-[#292F36] pt-3 text-[11px] text-[#69727D]">
@@ -559,13 +542,10 @@ export default function AssistantPage() {
             </aside>
 
             {/* Main Assistant */}
-
             <div className="flex min-w-0 flex-1 flex-col">
 
               {/* Assistant Header */}
-
               <div className="flex items-center justify-between border-b border-[#292F36] pb-4">
-
                 <div className="flex items-center gap-3">
                   <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#292F36] bg-[#171B20]">
                     <Bot size={20} className="text-[#7C9EFF]" />
@@ -589,19 +569,19 @@ export default function AssistantPage() {
                 <button
                   type="button"
                   onClick={() => void handleNewChat(mode)}
-                  disabled={loading}
+                  disabled={
+                    loading ||
+                    (mode === 'repository' && !selectedRepositoryId)
+                  }
                   className="flex items-center gap-2 rounded-lg border border-[#292F36] px-3 py-2 text-xs text-[#929AA5] transition hover:bg-[#171B20] hover:text-[#F1F3F5] disabled:opacity-40"
                 >
                   <Plus size={14} />
                   New Chat
                 </button>
-
               </div>
 
               {/* Mode Selector */}
-
               <div className="mt-4 flex gap-2">
-
                 <button
                   type="button"
                   onClick={() => void changeMode('general')}
@@ -629,13 +609,10 @@ export default function AssistantPage() {
                   <Code2 size={14} />
                   Ask Repository
                 </button>
-
               </div>
 
               {/* Context Selector */}
-
               <div className="mt-4 flex flex-wrap items-center gap-3 rounded-lg border border-[#292F36] bg-[#111418] px-4 py-3 text-xs">
-
                 {mode === 'general' ? (
                   <>
                     <Sparkles size={14} className="text-[#7C9EFF]" />
@@ -650,7 +627,10 @@ export default function AssistantPage() {
                   </>
                 ) : (
                   <>
-                    <FileCode2 size={15} className="text-[#7C9EFF]" />
+                    <FileCode2
+                      size={15}
+                      className="text-[#7C9EFF]"
+                    />
 
                     <span className="text-[#929AA5]">
                       Repository:
@@ -693,28 +673,33 @@ export default function AssistantPage() {
                     )}
                   </>
                 )}
-
               </div>
 
               {/* Messages */}
-
               <div className="my-4 flex-1 space-y-6 overflow-y-auto py-2">
-
                 {loadingMessages && (
                   <div className="flex items-center justify-center py-12 text-xs text-[#929AA5]">
-                    <LoaderCircle size={15} className="mr-2 animate-spin" />
+                    <LoaderCircle
+                      size={15}
+                      className="mr-2 animate-spin"
+                    />
                     Restoring conversation...
                   </div>
                 )}
 
                 {!loadingMessages && messages.length === 0 && (
                   <div className="flex min-h-[350px] flex-col items-center justify-center px-4 text-center">
-
                     <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-[#292F36] bg-[#171B20]">
                       {mode === 'repository' ? (
-                        <Code2 size={25} className="text-[#7C9EFF]" />
+                        <Code2
+                          size={25}
+                          className="text-[#7C9EFF]"
+                        />
                       ) : (
-                        <Sparkles size={25} className="text-[#7C9EFF]" />
+                        <Sparkles
+                          size={25}
+                          className="text-[#7C9EFF]"
+                        />
                       )}
                     </div>
 
@@ -749,7 +734,6 @@ export default function AssistantPage() {
                         </button>
                       ))}
                     </div>
-
                   </div>
                 )}
 
@@ -782,7 +766,9 @@ export default function AssistantPage() {
                       }`}
                     >
                       <div className="mb-2 text-xs font-medium text-[#929AA5]">
-                        {message.role === 'assistant' ? 'DevSync AI' : 'You'}
+                        {message.role === 'assistant'
+                          ? 'DevSync AI'
+                          : 'You'}
                       </div>
 
                       <div className="whitespace-pre-wrap break-words text-sm leading-7 text-[#F1F3F5]">
@@ -791,9 +777,11 @@ export default function AssistantPage() {
 
                       {message.sources && message.sources.length > 0 && (
                         <div className="mt-4 border-t border-[#292F36] pt-3">
-
                           <div className="mb-2 flex items-center gap-2 text-xs font-medium text-[#929AA5]">
-                            <FileCode2 size={13} className="text-[#7C9EFF]" />
+                            <FileCode2
+                              size={13}
+                              className="text-[#7C9EFF]"
+                            />
                             Retrieved sources ({message.sources.length})
                           </div>
 
@@ -823,14 +811,14 @@ export default function AssistantPage() {
 
                                   {typeof source.similarity === 'number' && (
                                     <span>
-                                      Similarity {(source.similarity * 100).toFixed(1)}%
+                                      Similarity{' '}
+                                      {(source.similarity * 100).toFixed(1)}%
                                     </span>
                                   )}
                                 </div>
                               </div>
                             ))}
                           </div>
-
                         </div>
                       )}
                     </div>
@@ -840,11 +828,17 @@ export default function AssistantPage() {
                 {loading && (
                   <div className="flex items-center gap-3">
                     <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#292F36] bg-[#171B20]">
-                      <Bot size={16} className="text-[#7C9EFF]" />
+                      <Bot
+                        size={16}
+                        className="text-[#7C9EFF]"
+                      />
                     </div>
 
                     <div className="flex items-center gap-2 rounded-xl border border-[#292F36] bg-[#111418] px-4 py-3 text-xs text-[#929AA5]">
-                      <LoaderCircle size={14} className="animate-spin" />
+                      <LoaderCircle
+                        size={14}
+                        className="animate-spin"
+                      />
                       {mode === 'repository'
                         ? 'Searching code and generating answer...'
                         : 'DevSync AI is thinking...'}
@@ -853,26 +847,25 @@ export default function AssistantPage() {
                 )}
 
                 <div ref={messagesEndRef} />
-
               </div>
 
               {/* Error */}
-
               {error && (
                 <div className="mb-3 flex items-start gap-2 rounded-lg border border-[#F85149]/30 bg-[#F85149]/5 px-4 py-3 text-xs text-[#F85149]">
-                  <AlertCircle size={15} className="mt-0.5 shrink-0" />
+                  <AlertCircle
+                    size={15}
+                    className="mt-0.5 shrink-0"
+                  />
                   <span>{error}</span>
                 </div>
               )}
 
               {/* Input */}
-
               <form
                 onSubmit={(event) => void sendMessage(event)}
                 className="border-t border-[#292F36] pt-4"
               >
                 <div className="flex items-end gap-3 rounded-xl border border-[#292F36] bg-[#111418] p-3 transition focus-within:border-[#7C9EFF]/60">
-
                   <textarea
                     ref={textareaRef}
                     value={input}
@@ -901,12 +894,14 @@ export default function AssistantPage() {
                     aria-label="Send message"
                   >
                     {loading ? (
-                      <LoaderCircle size={17} className="animate-spin" />
+                      <LoaderCircle
+                        size={17}
+                        className="animate-spin"
+                      />
                     ) : (
                       <Send size={17} />
                     )}
                   </button>
-
                 </div>
 
                 <div className="mt-2 flex justify-between text-[11px] text-[#69727D]">
@@ -919,7 +914,6 @@ export default function AssistantPage() {
                   </span>
                 </div>
               </form>
-
             </div>
           </div>
         </div>
